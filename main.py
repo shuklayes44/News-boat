@@ -47,30 +47,31 @@ def x_weighted_length(s):
 
 
 def _trim_post(text, limit, measure):
-    """Shorten a post to fit `limit` WITHOUT cutting sentences in half where
-    possible: first drop trailing lines (keeping at least 2), then the hashtag
-    line, and only as a last resort cut at a word boundary."""
+    """Shorten a post to fit `limit` without cutting sentences in half where
+    possible. The first line (the hook) and the last body line (the question /
+    closing line) are kept; middle lines are dropped first, then the hashtag
+    line, and only as a last resort the text is cut at a word boundary."""
     lines = [l.rstrip() for l in text.split("\n") if l.strip()]
     hashtag_line = ""
     if lines and lines[-1].strip().startswith("#"):
         hashtag_line = lines.pop().strip()
     body_lines = lines
 
-    def total():
+    def joined():
         parts = body_lines + ([hashtag_line] if hashtag_line else [])
-        return measure("\n".join(parts))
+        return "\n".join(parts)
 
-    if total() <= limit:
-        return "\n".join(body_lines + ([hashtag_line] if hashtag_line else []))
+    if measure(joined()) <= limit:
+        return joined()
 
-    while total() > limit and len(body_lines) > 2:
-        body_lines.pop()
-    if total() > limit and hashtag_line:
+    while measure(joined()) > limit and len(body_lines) > 2:
+        body_lines.pop(len(body_lines) - 2)
+    if measure(joined()) > limit and hashtag_line:
         hashtag_line = ""
-    if total() <= limit:
-        return "\n".join(body_lines + ([hashtag_line] if hashtag_line else []))
+    if measure(joined()) <= limit:
+        return joined()
 
-    words = "\n".join(body_lines).split(" ")
+    words = joined().split(" ")
     while words and measure(" ".join(words) + "…") > limit:
         words.pop()
     return " ".join(words).rstrip(" ,;:-\n") + "…"
@@ -299,20 +300,28 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
             "precise, credible, no clickbait — but still engaging for social media, not "
             "sterile or robotic. EACH line must be exactly ONE short sentence, and the "
             "character limits below are HARD limits:\n"
-            "   - Line 1 (max 100 characters): opening statement with the core news fact "
-            "(who/what happened). Include ONE light, relevant emoji at the start most of "
-            "the time (e.g. 📉 markets, ⚖️ policy/legal, 🌍 world news) — occasionally "
-            "skip it for variety. No ALL-CAPS hype words, no multiple exclamation marks.\n"
-            "   - Line 2 (max 110 characters): the key supporting fact. Where the "
+            "   - Line 1 (max 95 characters): a hook that opens with the core news fact "
+            "and its stake (who/what happened, with the number or impact if there is one). "
+            "Include ONE light, relevant emoji at the start most of the time (e.g. 📉 "
+            "markets, ⚖️ policy/legal, 🌍 world news) — occasionally skip it for variety. "
+            "No ALL-CAPS hype words, no multiple exclamation marks.\n"
+            "   - Line 2 (max 100 characters): the key supporting fact. Where the "
             "headline/context supports it, include ONE specific number or statistic "
             "rather than vague words like 'a lot' or 'significant'.\n"
-            "   - Line 3 (max 90 characters): why it matters — the real-world implication "
-            "(markets, policy, jobs, prices, safety) as measured analysis, or brief "
-            "background context if no implication applies.\n"
-            "   - Line 4 (max 70 characters): EITHER a 'what to watch next' statement OR, "
-            "when the story genuinely invites it (a debate, an open question, real "
-            "trade-offs), a short genuine question for readers. Vary naturally; do not "
-            "force a question onto a story that does not call for one.\n"
+            "   - Line 3 (max 90 characters): what it means for an ordinary reader, "
+            "written directly to them ('your SIP', 'your EMI', 'your fuel bill', 'your "
+            "job'), as long as the headline/context genuinely supports it. If it does "
+            "not, give one line of measured analysis or background instead.\n"
+            "   - Line 4 (max 60 characters): in roughly 6 out of 10 posts, an easy "
+            "question about the practical impact that can be answered in one word or one "
+            "of two options (e.g. 'Buy the dip or wait?', 'Good move or too late?'), "
+            "optionally ending with 👇. In the other posts, a short 'what to watch next' "
+            "statement. NEVER ask readers to take sides on partisan politics, religion "
+            "or communal issues, and for stories about deaths, violence, accidents or "
+            "disasters use the 'what to watch next' statement with no question and no 👇.\n"
+            "   - IMPORTANT: Line 3 is dropped when the post is shortened for X/Twitter, so "
+            "Lines 1, 2 and 4 together must still read as a complete, sensible post "
+            "without it.\n"
             "   - Hashtag line (optional, see rule 5): placed right after Line 4.\n"
             "   - Then a line starting exactly with 'IMG_QUERY:' followed by a short "
             "1-4 word English stock-photo search phrase describing the single most "
@@ -334,19 +343,20 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
             "background, stakeholder or market implications, and a forward-looking closing "
             "paragraph. Use ONLY facts present in the headline and context given above — "
             "do NOT invent any numbers, quotes, names, dates, or details that are not "
-            "present in that information. If the given information is limited, keep the "
-            "paragraphs general/contextual (background, why it matters, what to watch next) "
-            "rather than fabricating specifics — depth should come from structure and "
-            "analysis, never from invented facts.\n"
+            "present in that information. If the given information is limited, keep "
+            "the paragraphs general/contextual (background, why it matters, what to watch "
+            "next) rather than fabricating specifics — depth should come from structure "
+            "and analysis, never from invented facts.\n"
             "4. ACCURACY IS CRITICAL across both the post and the article: only use facts "
             "present in the headline or context. Never invent, guess, or embellish.\n"
             "5. HASHTAGS: In roughly 7 out of 10 posts, add ONE line of 1-2 relevant, "
-            "specific hashtags (e.g. #IndiaNews #Markets), max 30 characters, right after "
+            "specific hashtags (e.g. #IndiaNews #Markets), max 25 characters, right after "
             "Line 4. In the other roughly 3 out of 10 posts, include NO hashtags at all, "
             "for natural variety. Never use more than 2 hashtags. NO hashtags and NO emoji "
             "anywhere in the DEK or BODY. Do not add any system code tags.\n"
-            "6. EMOJI: At most ONE emoji in the social post, only in Line 1. No emoji "
-            "anywhere else, including the website article.\n"
+            "6. EMOJI: At most ONE emoji in Line 1, plus an optional 👇 at the very end of "
+            "a question in Line 4. No other emoji anywhere, including the website "
+            "article.\n"
             "7. Total length of the SOCIAL POST (Lines 1-4 plus the hashtag line if "
             "present, excluding IMG_QUERY/DEK/BODY) must stay under 400 characters. Respect "
             "every per-line limit above; short, tight sentences are better than long ones."
@@ -418,7 +428,7 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
         else:
             break
 
-    return None, category, live_headline, None, None
+    return None, category, live_headline, None,
 
 
 CATEGORY_FALLBACK_IMAGES = {
@@ -481,8 +491,77 @@ def _recolor_logo_white(logo):
     return Image.merge("RGBA", (white, white, white, a))
 
 
-CARD_LAYOUTS = ["bottom", "top", "bottom_accent"]
-ACCENT_LINE_COLORS = [(30, 58, 95), (91, 33, 33), (27, 67, 50), (55, 55, 60)]
+CATEGORY_STYLES = {
+    "india": ("INDIA", (37, 99, 235)),
+    "global": ("WORLD", (14, 165, 233)),
+    "geopolitics": ("GEOPOLITICS", (220, 38, 38)),
+    "technology": ("TECH", (124, 58, 237)),
+    "stock market": ("MARKETS", (22, 163, 74)),
+    "economic": ("ECONOMY", (217, 119, 6)),
+}
+
+# Add or remove "top"/"bottom" here to change which layouts are used.
+CARD_LAYOUTS = ["bottom", "top"]
+
+_NUM_RE = re.compile(r"^[₹$€£]?\d")
+
+
+def _lighten(rgb, amount=0.35):
+    return tuple(int(c + (255 - c) * amount) for c in rgb)
+
+
+def _wrap_by_pixels(draw, text, font, max_width):
+    lines, current = [], ""
+    for word in text.split():
+        trial = f"{current} {word}".strip()
+        if not current or draw.textlength(trial, font=font) <= max_width:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _fit_headline(draw, text, max_width, max_lines=2):
+    """Largest font size (42 -> 30) at which the headline fits in max_lines."""
+    for size in (42, 40, 38, 36, 34, 32, 30):
+        font = get_font(size, bold=True)
+        lines = _wrap_by_pixels(draw, text, font, max_width)
+        if len(lines) <= max_lines:
+            return font, lines
+    font = get_font(30, bold=True)
+    lines = _wrap_by_pixels(draw, text, font, max_width)[:max_lines]
+    last = lines[-1]
+    while last and draw.textlength(last + "…", font=font) > max_width:
+        last = last[:-1]
+    lines[-1] = last.rstrip() + "…"
+    return font, lines
+
+
+def _draw_headline(draw, x, y, lines, font, line_h, accent):
+    """White headline; the first two number-like words (e.g. 900, 3%, ₹5,000) are
+    drawn in the category's accent colour."""
+    highlighted = 0
+    space = draw.textlength(" ", font=font)
+    for line in lines:
+        cx = x
+        for word in line.split(" "):
+            is_num = bool(_NUM_RE.match(word)) and highlighted < 2
+            if is_num:
+                highlighted += 1
+            draw.text((cx, y), word, fill=accent if is_num else "#FFFFFF", font=font)
+            cx += draw.textlength(word, font=font) + space
+        y += line_h
+
+
+def _draw_chip(draw, x, y, label, color, font):
+    bbox = draw.textbbox((0, 0), label, font=font)
+    w = int(draw.textlength(label, font=font)) + 32
+    h = (bbox[3] - bbox[1]) + 18
+    draw.rounded_rectangle([x, y, x + w, y + h], radius=6, fill=color)
+    draw.text((x + 16, y + 9 - bbox[1]), label, fill="#FFFFFF", font=font)
 
 
 def create_news_card_overlay(base_img_url, headline_text, category_badge):
@@ -496,10 +575,8 @@ def create_news_card_overlay(base_img_url, headline_text, category_badge):
         layout = random.choice(CARD_LAYOUTS)
         print(f"Using card layout: {layout}")
 
-        clean_headline = headline_text.split(" - ")[0]
-        title_font = get_font(34, bold=True)
-        wrapped_lines = textwrap.wrap(clean_headline, width=42)[:2]
-        src_font = get_font(20, bold=False)
+        label, color = CATEGORY_STYLES.get(category_badge, ("NEWS", (55, 65, 81)))
+        clean_headline = headline_text.split(" - ")[0].strip()
 
         logo_img = None
         if os.path.exists(LOGO_PATH):
@@ -513,50 +590,51 @@ def create_news_card_overlay(base_img_url, headline_text, category_badge):
                 print(f"Logo Overlay Error: {e}")
         else:
             print(f"WARNING: Logo not found at {LOGO_PATH}.")
+        logo_h = logo_img.height if logo_img else 0
 
+        text_x = 64
+        measure = ImageDraw.Draw(img)
+        head_font, head_lines = _fit_headline(measure, clean_headline, 1080 - text_x - 40)
+        chip_font = get_font(22, bold=True)
+        chip_bbox = measure.textbbox((0, 0), label, font=chip_font)
+        chip_h = (chip_bbox[3] - chip_bbox[1]) + 18
+        line_h = int(getattr(head_font, "size", 38) * 1.25)
+        src_font = get_font(20, bold=False)
+        caption = "WorldScopeX · " + time.strftime("%d %b %Y", time.gmtime(time.time() + 19800))
+        block_h = chip_h + 16 + line_h * len(head_lines) + 10 + 26
+
+        overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
         if layout == "top":
-            bar_h = 260
-            overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-            odraw = ImageDraw.Draw(overlay)
-            for i in range(bar_h):
-                alpha = int(235 * (1 - i / bar_h))
+            y0 = 30 + (logo_h + 20 if logo_img else 14)
+            grad_h = y0 + block_h + 130
+            for i in range(grad_h):
+                alpha = int(235 * (1 - (i / grad_h) ** 2.2))
                 odraw.line([(0, i), (1080, i)], fill=(8, 10, 16, alpha))
             odraw.rectangle([(0, 0), (1080, 30)], fill=(8, 10, 16, 245))
-            img = Image.alpha_composite(img, overlay)
-            draw = ImageDraw.Draw(img)
-
-            y_text = 30
-            if logo_img:
-                img.paste(logo_img, (40, y_text), logo_img)
-                y_text += logo_img.height + 18
-            for line in wrapped_lines:
-                draw.text((40, y_text), line, fill="#FFFFFF", font=title_font)
-                y_text += 44
-            draw.text((40, y_text + 6), f"WorldScopeX · {category_badge.title()}", fill="#9CA3AF", font=src_font)
-
+            logo_xy = (40, 30)
         else:
-            bar_h = 260
-            overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-            odraw = ImageDraw.Draw(overlay)
-            for i in range(bar_h):
-                alpha = int(235 * (i / bar_h))
-                odraw.line([(0, 1080 - bar_h + i), (1080, 1080 - bar_h + i)], fill=(8, 10, 16, alpha))
+            y0 = 1080 - 50 - 26 - block_h
+            grad_top = max(0, y0 - logo_h - 80)
+            grad_h = 1080 - grad_top
+            for i in range(grad_h):
+                alpha = int(235 * (i / grad_h) ** 0.6)
+                odraw.line([(0, grad_top + i), (1080, grad_top + i)], fill=(8, 10, 16, alpha))
             odraw.rectangle([(0, 1080 - 50), (1080, 1080)], fill=(8, 10, 16, 245))
-            img = Image.alpha_composite(img, overlay)
-            draw = ImageDraw.Draw(img)
+            logo_xy = (40, y0 - logo_h - 22)
 
-            if layout == "bottom_accent":
-                accent = random.choice(ACCENT_LINE_COLORS)
-                draw.rectangle([(0, 0), (1080, 6)], fill=accent)
+        img = Image.alpha_composite(img, overlay)
+        draw = ImageDraw.Draw(img)
 
-            if logo_img:
-                img.paste(logo_img, (40, 1080 - bar_h - logo_img.height - 18), logo_img)
+        if logo_img:
+            img.paste(logo_img, logo_xy, logo_img)
 
-            y_text = 1080 - bar_h + 30
-            for line in wrapped_lines:
-                draw.text((40, y_text), line, fill="#FFFFFF", font=title_font)
-                y_text += 44
-            draw.text((40, y_text + 6), f"WorldScopeX · {category_badge.title()}", fill="#9CA3AF", font=src_font)
+        draw.rectangle([40, y0, 46, y0 + block_h], fill=color)
+        _draw_chip(draw, text_x, y0, label, color, chip_font)
+        y = y0 + chip_h + 16
+        _draw_headline(draw, text_x, y, head_lines, head_font, line_h, _lighten(color))
+        y += line_h * len(head_lines) + 10
+        draw.text((text_x, y), caption, fill="#D1D5DB", font=src_font)
 
         output_path = "final_card.png"
         img.convert("RGB").save(output_path)
