@@ -6,6 +6,7 @@ import base64
 import random
 import textwrap
 import urllib.parse
+import calendar
 import unicodedata
 import feedparser
 import requests
@@ -25,7 +26,9 @@ FONT_REGULAR_PATH = "fonts/Roboto-Regular.ttf"
 WEBSITE_DATA_PATH = "src/data/articles.ts"
 
 HISTORY_FILE = "posted_history.json"
-HISTORY_MAX = 40
+HISTORY_MAX = 150
+STATE_FILE = "card_state.json"
+MAX_AGE_HOURS = 24
 
 # Threads allows 500 chars, X allows 280 (weighted). We keep a longer version
 # for Threads and a shorter one for X, so nothing is cut mid-sentence.
@@ -160,107 +163,124 @@ def fetch_full_article_text(url, max_chars=4000):
         return None
 
 
-def fetch_live_google_news(topic_query):
-    formatted_query = topic_query.replace(' ', '+')
-    rss_url = f"https://news.google.com/rss/search?q={formatted_query}&hl=en-IN&gl=IN&ceid=IN:en"
-    try:
-        feed = feedparser.parse(rss_url)
-        if feed.entries and len(feed.entries) > 0:
-            selected = random.choice(feed.entries[:10])
-            summary = _clean_rss_summary(selected.get("summary", ""))
-            link = selected.get("link", "")
-            return selected.title, summary, link
-    except Exception as e:
-        print(f"Google News RSS Error: {e}")
-    return None, None, None
+# Publisher feeds give a direct article link and a real summary.
+FEEDS = [
+    ("india", "The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+    ("india", "Indian Express", "https://indianexpress.com/section/india/feed/"),
+    ("global", "BBC", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("technology", "BBC", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
+    ("technology", "Indian Express", "https://indianexpress.com/section/technology/feed/"),
+    ("stock market", "Mint", "https://www.livemint.com/rss/markets"),
+    ("economic", "The Hindu", "https://www.thehindu.com/business/Economy/feeder/default.rss"),
+    ("economic", "BBC", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+]
+
+SENSITIVE_RE = re.compile(
+    r"\b(dead|death|dies|died|kill|killed|kills|attack|blast|crash|collapse|court|verdict|"
+    r"arrest|arrested|charged|election|poll|riot|war|strike|strikes|resign|resigns)\b", re.I)
 
 
-def fetch_top_headlines(edition="india"):
-    if edition == "world":
-        rss_url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
-    else:
-        rss_url = "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+def _is_fresh(entry):
+    stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not stamp:
+        return False
+    return 0 <= time.time() - calendar.timegm(stamp) <= MAX_AGE_HOURS * 3600
+
+
+def fetch_fresh_story(history):
+    """Returns (headline, category, summary, link, source) or None."""
+    feeds = FEEDS[:]
+    random.shuffle(feeds)
+    for category, source, url in feeds:
+        try:
+            res = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0 (WorldScopeXBot)"})
+            feed = feedparser.parse(res.content)
+        except Exception as e:
+            print(f"Feed error ({source}): {e}")
+            continue
+        items = [e for e in feed.entries[:15] if _is_fresh(e)]
+        random.shuffle(items)
+        for e in items:
+            title = e.get("title", "").strip()
+            if title and not is_duplicate_headline(title, history):
+                return title, category, _clean_rss_summary(e.get("summary", "")), e.get("link", ""), source
+    return None
+
+
+def confirmed_by_second_source(headline, source):
+    """For sensitive stories: look for another publisher reporting the same thing."""
+    words = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", headline) if len(w) > 3}
+    query = urllib.parse.quote(" ".join(list(words)[:8]) + " when:1d")
     try:
-        feed = feedparser.parse(rss_url)
-        if feed.entries and len(feed.entries) > 0:
-            selected = random.choice(feed.entries[:6])
-            summary = _clean_rss_summary(selected.get("summary", ""))
-            link = selected.get("link", "")
-            return selected.title, summary, link
+        feed = feedparser.parse(f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en")
+        for e in feed.entries[:15]:
+            title, _, publisher = e.get("title", "").rpartition(" - ")
+            if not title or source.lower() in publisher.lower():
+                continue
+            other = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", title) if len(w) > 3}
+            if words and len(words & other) / len(words) >= 0.4:
+                return True
     except Exception as e:
-        print(f"Google News Top Headlines RSS Error: {e}")
-    return None, None, None
+        print(f"Second-source check error: {e}")
+    return False
+
+
+def passes_fact_check(client, models, source_text, draft):
+    prompt = (
+        "You are a strict news fact checker. SOURCE:\n" + source_text +
+        "\n\nDRAFT:\n" + draft +
+        "\n\nReply FAIL if the draft states any fact, number, cause, name, quote, impact or status "
+        "that the SOURCE does not state (for example 'appointed' when the source says 'recommended', "
+        "or 'signed' when it says 'will sign'). A neutral question is allowed. "
+        "Otherwise reply PASS. Reply with one word only.")
+    for model_name in models:
+        try:
+            answer = client.models.generate_content(model=model_name, contents=prompt).text.strip().upper()
+            print(f"Fact check ({model_name}): {answer}")
+            return answer.startswith("PASS")
+        except Exception as e:
+            print(f"Fact check error ({model_name}): {e}")
+            time.sleep(5)
+    return False
 
 
 def generate_news_with_gemini(custom_headline=None, custom_category=None):
+    """Returns (text, category, headline, source, website_content). text is None when nothing is safe to post."""
+    nothing = (None, "india", None, None, None)
     if not GEMINI_API_KEY:
         print("Error: GEMINI_API_KEY Missing!")
-        return None, "india", None, None, None
-
-    topics = [
-        ("India breaking news live updates", "india"),
-        ("global world breaking news today", "global"),
-        ("world geopolitics international relations breaking news", "geopolitics"),
-        ("technology AI news breaking launch", "technology"),
-        ("stock market Nifty Sensex breaking news", "stock market"),
-        ("Indian economy business economic policy news", "economic"),
-    ]
-
-    def fetch_one_headline():
-        use_top_headlines = random.random() < 0.7
-        if use_top_headlines:
-            edition = random.choice(["india", "world"])
-            cat = "india" if edition == "india" else "global"
-            print(f"Fetching Google News TOP HEADLINES ({edition} edition)...")
-            headline, summary, link = fetch_top_headlines(edition)
-        else:
-            selected_query, cat = random.choice(topics)
-            print(f"Fetching Live Breaking News for query: '{selected_query}'...")
-            headline, summary, link = fetch_live_google_news(selected_query)
-
-        if not headline:
-            print("Primary query skipped, checking fallback news topics...")
-            headline, summary, link = fetch_top_headlines("india")
-            cat = "india"
-            if not headline:
-                for query, c in topics:
-                    headline, summary, link = fetch_live_google_news(query)
-                    if headline:
-                        cat = c
-                        break
-        return headline, cat, summary, link
+        return nothing
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     models_to_try = ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.6-flash']
-
-    HEADLINE_ATTEMPTS = 1 if custom_headline else 3
+    HEADLINE_ATTEMPTS = 1 if custom_headline else 6
+    tried = []
 
     for headline_attempt in range(HEADLINE_ATTEMPTS):
-        rss_summary, rss_link = "", ""
+        rss_summary, rss_link, source = "", "", None
         if custom_headline:
             live_headline = custom_headline
             category = custom_category if custom_category else "technology"
-            print(f"Using CUSTOM headline (manual trigger): '{live_headline}' [category: {category}]")
             skip_allowed = False
         else:
-            live_headline, category, rss_summary, rss_link = fetch_one_headline()
-            if not live_headline:
-                print("Error: Could not fetch real live news RSS feed. Aborting execution.")
-                return None, category, None, None, None
-            print(f"SUCCESS: Fresh Live Headline Fetched -> {live_headline}")
-
-            recent_history = load_recent_headlines()
-            is_last_attempt = headline_attempt >= HEADLINE_ATTEMPTS - 1
-            if is_duplicate_headline(live_headline, recent_history) and not is_last_attempt:
-                print(f"DUPLICATE: '{live_headline}' looks like something posted recently — trying a different headline.")
+            story = fetch_fresh_story(load_recent_headlines() + tried)
+            if not story:
+                print("No fresh, new story found.")
+                return nothing
+            live_headline, category, rss_summary, rss_link, source = story
+            tried.append(live_headline)
+            print(f"Story from {source}: {live_headline}")
+            if SENSITIVE_RE.search(live_headline) and not confirmed_by_second_source(live_headline, source):
+                print("Sensitive story without a second source, skipping.")
                 continue
-
-            skip_allowed = headline_attempt < HEADLINE_ATTEMPTS - 1
+            skip_allowed = True
 
         full_article_text = None
         if not custom_headline and rss_link:
-            print("Attempting to fetch full original article for factual context...")
             full_article_text = fetch_full_article_text(rss_link)
+        if not custom_headline and not full_article_text and len(rss_summary) < 60:
+            print("Not enough source material, skipping.")
+            continue
 
         skip_instruction = (
             "\n0. IMPORTANCE FILTER: This bot only posts genuinely significant, "
@@ -291,75 +311,28 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
             f"{context_line}"
             f"{skip_instruction}\n"
             "STRICT FORMATTING RULES:\n"
-            "1. Language: Professional English for a global audience, with special emphasis "
-            "on relevance to Indian readers — where the headline supports it, note the "
-            "impact on India (markets, policy, jobs, prices) without inventing anything not "
-            "in the headline or context.\n"
-            "2. Structure of the SOCIAL POST (this part only). Write in a professional, "
-            "authoritative register like a top-tier wire service (Reuters/Bloomberg/AP) — "
-            "precise, credible, no clickbait — but still engaging for social media, not "
-            "sterile or robotic. EACH line must be exactly ONE short sentence, and the "
-            "character limits below are HARD limits:\n"
-            "   - Line 1 (max 95 characters): a hook that opens with the core news fact "
-            "and its stake (who/what happened, with the number or impact if there is one). "
-            "Include ONE light, relevant emoji at the start most of the time (e.g. 📉 "
-            "markets, ⚖️ policy/legal, 🌍 world news) — occasionally skip it for variety. "
-            "No ALL-CAPS hype words, no multiple exclamation marks.\n"
-            "   - Line 2 (max 100 characters): the key supporting fact. Where the "
-            "headline/context supports it, include ONE specific number or statistic "
-            "rather than vague words like 'a lot' or 'significant'.\n"
-            "   - Line 3 (max 90 characters): what it means for an ordinary reader, "
-            "written directly to them ('your SIP', 'your EMI', 'your fuel bill', 'your "
-            "job'), as long as the headline/context genuinely supports it. If it does "
-            "not, give one line of measured analysis or background instead.\n"
-            "   - Line 4 (max 60 characters): in roughly 6 out of 10 posts, an easy "
-            "question about the practical impact that can be answered in one word or one "
-            "of two options (e.g. 'Buy the dip or wait?', 'Good move or too late?'), "
-            "optionally ending with 👇. In the other posts, a short 'what to watch next' "
-            "statement. NEVER ask readers to take sides on partisan politics, religion "
-            "or communal issues, and for stories about deaths, violence, accidents or "
-            "disasters use the 'what to watch next' statement with no question and no 👇.\n"
-            "   - IMPORTANT: Line 3 is dropped when the post is shortened for X/Twitter, so "
-            "Lines 1, 2 and 4 together must still read as a complete, sensible post "
-            "without it.\n"
-            "   - Hashtag line (optional, see rule 5): placed right after Line 4.\n"
-            "   - Then a line starting exactly with 'IMG_QUERY:' followed by a short "
-            "1-4 word English stock-photo search phrase describing the single most "
-            "visually common, easy-to-find subject of this news. Keep it SIMPLE and "
-            "generic. CRITICAL: if this news is specifically about India, you MUST "
-            "include the word 'Indian' or 'India' in the phrase — otherwise a generic "
-            "word can pull an unrelated country's imagery. Never name a country in the "
-            "query that isn't the one this story is actually about.\n"
+            "1. Language: clear, professional English in wire-service style. No clickbait.\n"
+            "2. SOCIAL POST: each line is ONE short sentence.\n"
+            "   - Line 1 (max 95 characters): the single most important fact first. No emoji.\n"
+            "   - Line 2 (max 100 characters): one supporting fact, with a number only if the source gives it.\n"
+            "   - Line 3 (max 90 characters): why it matters, only if the source supports it, else background from the source.\n"
+            "   - Line 4 (max 70 characters): either a SPECIFIC question tied to this story, or what happens next "
+            "according to the source. Never generic questions like 'Good move or too late?'. No question on "
+            "deaths, violence, disasters, religion or party politics. If neither fits, leave Line 4 out.\n"
+            "   - Attribute claims to whoever made them ('X said'). Keep status exact "
+            "(proposed, recommended, will sign are not done).\n"
+            "   - Hashtag line: 1 or 2 specific hashtags.\n"
             "3. Then add TWO MORE lines for the WEBSITE ARTICLE version:\n"
             "   - A line starting exactly with 'DEK:' followed by one factual one-sentence "
             "subheading (max 20 words) summarizing the news, using only facts from the "
             "headline/context above.\n"
-            "   - A line starting exactly with 'BODY:' followed by 4 to 7 news-style "
-            "paragraphs (use the FULL range — 6 to 7 paragraphs — when the FULL ARTICLE "
-            "CONTEXT above gives enough real material; use fewer, around 4, only when "
-            "context is limited to a bare headline), each on its own line, written in the "
-            "polished, analytical style of a premium wire service (Reuters/Bloomberg/BBC) "
-            "— lead paragraph with the core fact, followed by supporting detail, context/"
-            "background, stakeholder or market implications, and a forward-looking closing "
-            "paragraph. Use ONLY facts present in the headline and context given above — "
-            "do NOT invent any numbers, quotes, names, dates, or details that are not "
-            "present in that information. If the given information is limited, keep "
-            "the paragraphs general/contextual (background, why it matters, what to watch "
-            "next) rather than fabricating specifics — depth should come from structure "
-            "and analysis, never from invented facts.\n"
+            "   - A line starting exactly with 'BODY:' followed by 2 to 3 short paragraphs, "
+            "each on its own line, restating only what the headline/context says. No added "
+            "background, implications or predictions.\n"
             "4. ACCURACY IS CRITICAL across both the post and the article: only use facts "
             "present in the headline or context. Never invent, guess, or embellish.\n"
-            "5. HASHTAGS: In roughly 7 out of 10 posts, add ONE line of 1-2 relevant, "
-            "specific hashtags (e.g. #IndiaNews #Markets), max 25 characters, right after "
-            "Line 4. In the other roughly 3 out of 10 posts, include NO hashtags at all, "
-            "for natural variety. Never use more than 2 hashtags. NO hashtags and NO emoji "
-            "anywhere in the DEK or BODY. Do not add any system code tags.\n"
-            "6. EMOJI: At most ONE emoji in Line 1, plus an optional 👇 at the very end of "
-            "a question in Line 4. No other emoji anywhere, including the website "
-            "article.\n"
-            "7. Total length of the SOCIAL POST (Lines 1-4 plus the hashtag line if "
-            "present, excluding IMG_QUERY/DEK/BODY) must stay under 400 characters. Respect "
-            "every per-line limit above; short, tight sentences are better than long ones."
+            "5. No emoji anywhere. No hashtags in DEK or BODY.\n"
+            "6. The SOCIAL POST must stay under 360 characters."
         )
 
         skipped_this_headline = False
@@ -374,7 +347,7 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
                     )
                     raw_text = response.text.strip()
 
-                    if skip_allowed and raw_text.strip().upper() == "SKIP":
+                    if skip_allowed and raw_text.upper().startswith("SKIP"):
                         print(f"Gemini judged headline too low-quality/trivial, skipping: '{live_headline}'")
                         skipped_this_headline = True
                         break
@@ -415,8 +388,14 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
                         website_content = {"dek": dek, "paragraphs": body_paragraphs}
 
                     if not custom_headline:
+                        material = f"{live_headline}\n{full_article_text or rss_summary}"
+                        draft = "\n".join([text, dek or ""] + body_paragraphs)
+                        if not passes_fact_check(client, models_to_try, material, draft):
+                            print("Draft failed fact check, skipping this story.")
+                            skipped_this_headline = True
+                            break
                         save_recent_headline(live_headline)
-                    return text, category, live_headline, image_query, website_content
+                    return text, category, live_headline, source, website_content
                 except Exception as e:
                     print(f"Gemini API ({model_name}) Attempt {attempt+1} Failed: {e}")
                     time.sleep(5 * (attempt + 1))
@@ -428,86 +407,23 @@ def generate_news_with_gemini(custom_headline=None, custom_category=None):
         else:
             break
 
-    return None, category, live_headline, None,
-
-
-CATEGORY_FALLBACK_IMAGES = {
-    "india": ["indian flag", "india map", "new delhi city"],
-    "global": ["world map", "globe earth", "international flags"],
-    "geopolitics": ["world map", "united nations", "world leaders meeting"],
-    "technology": ["technology computer", "artificial intelligence", "smartphone technology"],
-    "stock market": ["stock market chart", "stock exchange", "business finance"],
-    "economic": ["indian economy", "business finance city", "money currency"],
-}
-
-
-def _search_pexels(keyword):
-    try:
-        pex_url = f"https://api.pexels.com/v1/search?query={urllib.parse.quote(keyword)}&per_page=30"
-        pex_headers = {"Authorization": PEXELS_API_KEY}
-        res = requests.get(pex_url, headers=pex_headers, timeout=5)
-        if res.status_code == 200:
-            photos = res.json().get('photos', [])
-            if photos:
-                selected = random.choice(photos)
-                return selected['src']['large2x']
-    except Exception as e:
-        print(f"Pexels API Fetch Error ({keyword}): {e}")
-    return None
-
-
-def get_dynamic_unique_image_url(news_text, category, image_query=None):
-    candidates = []
-    if image_query:
-        query_lower = image_query.lower()
-        text_lower = (news_text or "").lower()
-        mentions_india = "india" in text_lower or "indian" in text_lower
-        if category == "india" and mentions_india and "india" not in query_lower and "indian" not in query_lower:
-            candidates.append(f"Indian {image_query}")
-        candidates.append(image_query)
-        words = image_query.split()
-        if len(words) > 2:
-            candidates.append(" ".join(words[:2]))
-
-    candidates.extend(CATEGORY_FALLBACK_IMAGES.get(category, ["news update"]))
-
-    if PEXELS_API_KEY:
-        for keyword in candidates:
-            print(f"Trying Pexels search: '{keyword}'...")
-            result = _search_pexels(keyword)
-            if result:
-                print(f"Pexels match found for: '{keyword}'")
-                return result
-        print("No Pexels match found for any candidate keyword — using random fallback image.")
-
-    sig_rand = random.randint(100, 99999)
-    return f"https://picsum.photos/seed/{sig_rand}/1080/1080"
-
-
-def _recolor_logo_white(logo):
-    logo = logo.convert("RGBA")
-    r, g, b, a = logo.split()
-    white = Image.new("L", logo.size, 255)
-    return Image.merge("RGBA", (white, white, white, a))
+    return nothing
 
 
 CATEGORY_STYLES = {
     "india": ("INDIA", (37, 99, 235)),
-    "global": ("WORLD", (14, 165, 233)),
-    "geopolitics": ("GEOPOLITICS", (220, 38, 38)),
+    "global": ("WORLD", (13, 148, 136)),
+    "geopolitics": ("GEOPOLITICS", (200, 16, 46)),
     "technology": ("TECH", (124, 58, 237)),
-    "stock market": ("MARKETS", (22, 163, 74)),
-    "economic": ("ECONOMY", (217, 119, 6)),
+    "stock market": ("MARKETS", (22, 140, 74)),
+    "economic": ("ECONOMY", (194, 100, 6)),
 }
 
-# Add or remove "top"/"bottom" here to change which layouts are used.
-CARD_LAYOUTS = ["bottom", "top"]
-
-_NUM_RE = re.compile(r"^[₹$€£]?\d")
-
-
-def _lighten(rgb, amount=0.35):
-    return tuple(int(c + (255 - c) * amount) for c in rgb)
+CARD_LAYOUTS = ["light", "dark", "sidebar", "block"]
+NAVY, WHITE, INK = (12, 33, 69), (255, 255, 255), (20, 20, 24)
+_FIGURE_RE = re.compile(
+    r"(?:(?:Rs\.?|₹|\$|€|£)\s?\d[\d,.]*(?:\s?(?:lakh crore|crore|lakh|billion|million|trillion|bn))?"
+    r"|\d[\d,.]*\s?(?:%|per ?cent|lakh crore|crore|billion|million|trillion))", re.I)
 
 
 def _wrap_by_pixels(draw, text, font, max_width):
@@ -524,121 +440,99 @@ def _wrap_by_pixels(draw, text, font, max_width):
     return lines
 
 
-def _fit_headline(draw, text, max_width, max_lines=2):
-    """Largest font size (42 -> 30) at which the headline fits in max_lines."""
-    for size in (42, 40, 38, 36, 34, 32, 30):
-        font = get_font(size, bold=True)
+def _fit(draw, text, max_width, max_height, start, stop, bold=True):
+    for size in range(start, stop - 1, -2):
+        font = get_font(size, bold=bold)
         lines = _wrap_by_pixels(draw, text, font, max_width)
-        if len(lines) <= max_lines:
-            return font, lines
-    font = get_font(30, bold=True)
-    lines = _wrap_by_pixels(draw, text, font, max_width)[:max_lines]
-    last = lines[-1]
-    while last and draw.textlength(last + "…", font=font) > max_width:
-        last = last[:-1]
-    lines[-1] = last.rstrip() + "…"
-    return font, lines
+        line_h = int(size * 1.22)
+        if len(lines) * line_h <= max_height and all(draw.textlength(l, font=font) <= max_width for l in lines):
+            return font, lines, line_h
+    lines = _wrap_by_pixels(draw, text, font, max_width)[:max(1, max_height // line_h)]
+    lines[-1] = lines[-1].rstrip(" .,") + "…"
+    return font, lines, line_h
 
 
-def _draw_headline(draw, x, y, lines, font, line_h, accent):
-    """White headline; the first two number-like words (e.g. 900, 3%, ₹5,000) are
-    drawn in the category's accent colour."""
-    highlighted = 0
-    space = draw.textlength(" ", font=font)
-    for line in lines:
-        cx = x
-        for word in line.split(" "):
-            is_num = bool(_NUM_RE.match(word)) and highlighted < 2
-            if is_num:
-                highlighted += 1
-            draw.text((cx, y), word, fill=accent if is_num else "#FFFFFF", font=font)
-            cx += draw.textlength(word, font=font) + space
-        y += line_h
-
-
-def _draw_chip(draw, x, y, label, color, font):
-    bbox = draw.textbbox((0, 0), label, font=font)
-    w = int(draw.textlength(label, font=font)) + 32
-    h = (bbox[3] - bbox[1]) + 18
-    draw.rounded_rectangle([x, y, x + w, y + h], radius=6, fill=color)
-    draw.text((x + 16, y + 9 - bbox[1]), label, fill="#FFFFFF", font=font)
-
-
-def create_news_card_overlay(base_img_url, headline_text, category_badge):
+def _next_layout():
+    last = None
     try:
-        res = requests.get(base_img_url, timeout=12)
-        if res.status_code != 200:
-            res = requests.get("https://picsum.photos/1080/1080", timeout=12)
+        with open(STATE_FILE) as f:
+            last = json.load(f).get("layout")
+    except Exception:
+        pass
+    i = (CARD_LAYOUTS.index(last) + 1) % len(CARD_LAYOUTS) if last in CARD_LAYOUTS else 0
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump({"layout": CARD_LAYOUTS[i]}, f)
+    except Exception as e:
+        print(f"State save error: {e}")
+    return CARD_LAYOUTS[i]
 
-        img = Image.open(BytesIO(res.content)).convert("RGBA").resize((1080, 1080))
 
-        layout = random.choice(CARD_LAYOUTS)
-        print(f"Using card layout: {layout}")
+def create_news_card_overlay(headline_text, category_badge, dek=None, source=None, layout=None):
+    try:
+        layout = layout or _next_layout()
+        label, accent = CATEGORY_STYLES.get(category_badge, ("NEWS", (55, 65, 81)))
+        headline = headline_text.strip()
 
-        label, color = CATEGORY_STYLES.get(category_badge, ("NEWS", (55, 65, 81)))
-        clean_headline = headline_text.split(" - ")[0].strip()
+        bg = {"light": WHITE, "dark": NAVY, "sidebar": (246, 244, 239), "block": WHITE}[layout]
+        fg = WHITE if layout == "dark" else INK
+        muted = (200, 212, 232) if layout == "dark" else (90, 94, 104)
 
-        logo_img = None
-        if os.path.exists(LOGO_PATH):
-            try:
-                logo = Image.open(LOGO_PATH).convert("RGBA")
-                logo_w = 190
-                ratio = logo_w / logo.width
-                logo = logo.resize((logo_w, int(logo.height * ratio)))
-                logo_img = _recolor_logo_white(logo)
-            except Exception as e:
-                print(f"Logo Overlay Error: {e}")
+        img = Image.new("RGB", (1080, 1080), bg)
+        d = ImageDraw.Draw(img)
+        left, right = (112, 1016) if layout == "sidebar" else (64, 1016)
+        width = right - left
+
+        if layout == "light":
+            d.rectangle([0, 0, 1080, 140], fill=NAVY)
+        elif layout == "sidebar":
+            d.rectangle([0, 0, 48, 1080], fill=accent)
+        elif layout == "block":
+            d.rectangle([0, 0, 1080, 140], fill=accent)
+        brand = WHITE if layout in ("light", "dark", "block") else NAVY
+        if layout != "sidebar" and os.path.exists(LOGO_PATH):
+            logo = Image.open(LOGO_PATH).convert("RGBA")
+            logo.thumbnail((240, 100))
+            white = Image.new("RGBA", logo.size, WHITE)
+            img.paste(white, (left, 70 - logo.height // 2), logo.split()[3])
         else:
-            print(f"WARNING: Logo not found at {LOGO_PATH}.")
-        logo_h = logo_img.height if logo_img else 0
+            d.text((left, 44), "WorldScopeX", font=get_font(48), fill=brand)
 
-        text_x = 64
-        measure = ImageDraw.Draw(img)
-        head_font, head_lines = _fit_headline(measure, clean_headline, 1080 - text_x - 40)
-        chip_font = get_font(22, bold=True)
-        chip_bbox = measure.textbbox((0, 0), label, font=chip_font)
-        chip_h = (chip_bbox[3] - chip_bbox[1]) + 18
-        line_h = int(getattr(head_font, "size", 38) * 1.25)
-        src_font = get_font(20, bold=False)
-        caption = "WorldScopeX · " + time.strftime("%d %b %Y", time.gmtime(time.time() + 19800))
-        block_h = chip_h + 16 + line_h * len(head_lines) + 10 + 26
+        chip = get_font(28)
+        chip_w = d.textlength(label, font=chip) + 40
+        d.rectangle([left, 184, left + chip_w, 236], fill=accent)
+        d.text((left + 20, 193), label, font=chip, fill=WHITE)
 
-        overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-        odraw = ImageDraw.Draw(overlay)
-        if layout == "top":
-            y0 = 30 + (logo_h + 20 if logo_img else 14)
-            grad_h = y0 + block_h + 130
-            for i in range(grad_h):
-                alpha = int(235 * (1 - (i / grad_h) ** 2.2))
-                odraw.line([(0, i), (1080, i)], fill=(8, 10, 16, alpha))
-            odraw.rectangle([(0, 0), (1080, 30)], fill=(8, 10, 16, 245))
-            logo_xy = (40, 30)
-        else:
-            y0 = 1080 - 50 - 26 - block_h
-            grad_top = max(0, y0 - logo_h - 80)
-            grad_h = 1080 - grad_top
-            for i in range(grad_h):
-                alpha = int(235 * (i / grad_h) ** 0.6)
-                odraw.line([(0, grad_top + i), (1080, grad_top + i)], fill=(8, 10, 16, alpha))
-            odraw.rectangle([(0, 1080 - 50), (1080, 1080)], fill=(8, 10, 16, 245))
-            logo_xy = (40, y0 - logo_h - 22)
+        figure = _FIGURE_RE.search(headline)
+        font, lines, line_h = _fit(d, headline, width, (340 if dek else 440) if figure else (400 if dek else 560), 82, 46)
+        y = 276
+        for line in lines:
+            d.text((left, y), line, font=font, fill=fg)
+            y += line_h
 
-        img = Image.alpha_composite(img, overlay)
-        draw = ImageDraw.Draw(img)
+        y += 22
+        d.rectangle([left, y, left + 140, y + 8], fill=accent)
+        y += 36
 
-        if logo_img:
-            img.paste(logo_img, logo_xy, logo_img)
+        bottom = 790 if figure else 970
+        if dek and bottom - y > 80:
+            sfont, slines, sh = _fit(d, dek, width, bottom - y, 40, 30, bold=False)
+            for line in slines:
+                d.text((left, y), line, font=sfont, fill=muted)
+                y += sh
 
-        draw.rectangle([40, y0, 46, y0 + block_h], fill=color)
-        _draw_chip(draw, text_x, y0, label, color, chip_font)
-        y = y0 + chip_h + 16
-        _draw_headline(draw, text_x, y, head_lines, head_font, line_h, _lighten(color))
-        y += line_h * len(head_lines) + 10
-        draw.text((text_x, y), caption, fill="#D1D5DB", font=src_font)
+        if figure:
+            d.rectangle([left, 820, right, 950], fill=accent)
+            ffont, flines, _ = _fit(d, figure.group(0), width - 60, 100, 76, 44)
+            d.text((left + 30, 840), flines[0], font=ffont, fill=WHITE)
 
-        output_path = "final_card.png"
-        img.convert("RGB").save(output_path)
-        return output_path
+        small = get_font(26, bold=False)
+        date = time.strftime("%d %b %Y", time.gmtime(time.time() + 19800))
+        d.text((left, 1010), f"Source: {source}" if source else "WorldScopeX", font=small, fill=muted)
+        d.text((right - d.textlength(date, font=small), 1010), date, font=small, fill=muted)
+
+        img.save("final_card.png")
+        return "final_card.png"
     except Exception as e:
         print(f"News Card Overlay Creation Error: {e}")
         return None
@@ -661,6 +555,8 @@ def commit_card_to_github(image_path):
         subprocess.run(["git", "config", "user.name", "news-bot"], check=True)
         subprocess.run(["git", "config", "user.email", "news-bot@users.noreply.github.com"], check=True)
         subprocess.run(["git", "add", filename], check=True)
+        if os.path.exists(STATE_FILE):
+            subprocess.run(["git", "add", STATE_FILE], check=True)
         subprocess.run(["git", "commit", "-m", f"Add card image {filename} [skip ci]"], check=True)
         subprocess.run(["git", "push"], check=True)
 
@@ -693,7 +589,7 @@ def build_website_article(website_content, headline, category, image_url, rss_li
     now_iso = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
 
     source_note = {
-        "label": "Google News aggregation",
+        "label": "Publisher report",
         "detail": headline,
     }
     if rss_link:
@@ -712,7 +608,7 @@ def build_website_article(website_content, headline, category, image_url, rss_li
         "readingMinutes": reading_minutes,
         "heroImage": image_url,
         "imageAlt": headline,
-        "imageCredit": "Photo via Pexels",
+        "imageCredit": "WorldScopeX graphic",
         "tags": [site_category],
         "featured": False,
         "trending": False,
@@ -957,59 +853,35 @@ def send_direct_to_buffer(post_text, image_url=None, twitter_text=None):
         raise SystemExit(1)
 
 
-FOLLOW_LINES = [
-    "Follow for daily India & world news.",
-    "Follow for more updates like this.",
-    "Follow for daily news and updates.",
-]
-
-
 if __name__ == "__main__":
     custom_headline = os.getenv("CUSTOM_HEADLINE", "").strip() or None
     custom_category = os.getenv("CUSTOM_CATEGORY", "").strip() or None
 
-    text, category, headline, image_query, website_content = generate_news_with_gemini(custom_headline, custom_category)
+    text, category, headline, source, website_content = generate_news_with_gemini(custom_headline, custom_category)
 
-    if text and headline:
-        print(f"Image search query from Gemini: {image_query}")
-        base_img = get_dynamic_unique_image_url(text, category, image_query)
-        card_file = create_news_card_overlay(base_img, headline, category)
+    if not (text and headline):
+        print("Skipping execution: no story passed the checks.")
+        raise SystemExit(0)
 
-        final_image_url = None
-        if card_file:
-            final_image_url = commit_card_to_github(card_file)
-        if not final_image_url:
-            final_image_url = base_img
+    dek = website_content["dek"] if website_content else None
+    card_file = create_news_card_overlay(headline, category, dek, source)
+    final_image_url = commit_card_to_github(card_file) if card_file else None
 
-        print(f"Final Card Image URL: {final_image_url}")
+    try:
+        if website_content and final_image_url:
+            article, slug = build_website_article(website_content, headline, category, final_image_url, None)
+            publish_article_to_website(article)
+    except Exception as e:
+        print(f"Website publish step failed (social posting is unaffected): {e}")
 
-        # Website publish is ADDITIVE and non-blocking: any failure here is
-        # caught and logged, and can NEVER stop or affect social posting below.
-        # No website link is added to the social caption (Twitter restricted the
-        # account earlier after repeated shortened-link posts).
-        try:
-            if website_content:
-                article, slug = build_website_article(website_content, headline, category, final_image_url, None)
-                publish_article_to_website(article)
-            else:
-                print("No website content generated for this headline — skipping website publish.")
-        except Exception as e:
-            print(f"Website publish step failed (social posting is unaffected): {e}")
+    credit = f"Source: {source}" if source else ""
+    text_full = _trim_post(text, FULL_LIMIT - len(credit) - 1, len)
+    text_x = _trim_post(text, X_LIMIT - x_weighted_length(credit) - 1, x_weighted_length)
+    if credit:
+        text_full, text_x = f"{text_full}\n{credit}", f"{text_x}\n{credit}"
 
-        # Fuller text for Threads, shorter (sentence-safe) text for X.
-        text_full = text
-        text_x = _trim_post(text, X_LIMIT, x_weighted_length)
+    print(f"Post Text (Threads):\n{text_full}")
+    print(f"Post Text (X/Twitter):\n{text_x}")
+    send_direct_to_buffer(text_full, image_url=final_image_url, twitter_text=text_x)
+    
 
-        # Occasional follow prompt (about 1 in 6 posts), only where it fits.
-        if random.random() < 0.17:
-            cta = random.choice(FOLLOW_LINES)
-            if len(text_full) + 2 + len(cta) <= 480:
-                text_full = f"{text_full}\n\n{cta}"
-            if x_weighted_length(text_x) + 2 + x_weighted_length(cta) <= 278:
-                text_x = f"{text_x}\n\n{cta}"
-
-        print(f"Post Text (Threads):\n{text_full}")
-        print(f"Post Text (X/Twitter):\n{text_x}")
-        send_direct_to_buffer(text_full, image_url=final_image_url, twitter_text=text_x)
-    else:
-        print("Skipping execution: Live RSS news fetch or Gemini failed.")
